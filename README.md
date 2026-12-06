@@ -8,6 +8,7 @@ Programa em Python, com janela, que gera em **PDF** o **RPS-e** (Recibo Provisó
 
 - Janela simples (Tkinter) com duas abas: **Minha empresa** e **Nova nota**.
 - Dados da empresa (prestador) preenchidos uma vez e **salvos** para as próximas notas.
+- **Contratantes salvos**: botões *Salvar Contratante* e *Contratantes Salvos* guardam os clientes num banco SQLite (`contratantes.db`), com busca, edição e exclusão. Ao selecionar um cliente, o formulário é preenchido e só falta ajustar data, horário e valor.
 - **Logo da empresa** opcional no canto do PDF.
 - **Número da NFS-e automático**: continua de onde parou.
 - Descrição do serviço com **limite de caracteres** e quebra de linha automática dentro da moldura do PDF.
@@ -40,9 +41,9 @@ python gerador_rpse.py
 
 ## Onde ficam os arquivos
 
-| Rodando como | PDFs | Dados da empresa e contador |
+| Rodando como | PDFs | Empresa, contador e contratantes |
 |---|---|---|
-| `python gerador_rpse.py` | pasta `notas`, ao lado do programa | `empresa.json` e `ultimo_numero.txt`, ao lado do programa |
+| `python gerador_rpse.py` | pasta `notas`, ao lado do programa | `empresa.json`, `ultimo_numero.txt` e `contratantes.db`, ao lado do programa |
 | `.exe` | `Documentos\Gerador RPS-e\notas` | `Documentos\Gerador RPS-e` |
 
 ## Limitações
