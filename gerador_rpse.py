@@ -11,6 +11,9 @@ Como usar:
 
 import base64
 import io
+import re
+import sqlite3
+import unicodedata
 import json
 import os
 import sys
@@ -666,9 +669,252 @@ COR_AZUL = "#1f4e8c"
 COR_AZUL_ESCURO = "#163a68"
 
 
+# ---------------------------------------------------------------
+# 3b) CONTRATANTES SALVOS (banco SQLite)
+# ---------------------------------------------------------------
+ARQUIVO_BANCO = "contratantes.db"  # fica na pasta de dados (ao lado do programa; em Documentos no .exe)
+CAMPOS_CONTRATANTE = ("doc", "nome", "inscricao_municipal", "telefone", "email", "endereco",
+                      "municipio", "uf", "cep", "ibge", "descricao", "observacao")
+
+
+def so_digitos(texto):
+    return re.sub(r"\D", "", texto or "")
+
+
+def sem_acento(texto):
+    base = unicodedata.normalize("NFKD", (texto or "").lower())
+    return "".join(ch for ch in base if not unicodedata.combining(ch))
+
+
+def formatar_doc(texto):
+    d = so_digitos(texto)
+    if len(d) == 14:
+        return f"{d[:2]}.{d[2:5]}.{d[5:8]}/{d[8:12]}-{d[12:]}"
+    if len(d) == 11:
+        return f"{d[:3]}.{d[3:6]}.{d[6:9]}-{d[9:]}"
+    return texto or ""
+
+
+class BancoContratantes:
+    """Guarda os contratantes num arquivo SQLite. O CPF/CNPJ (só números) é único."""
+
+    def __init__(self, caminho):
+        self.caminho = caminho
+        os.makedirs(os.path.dirname(caminho), exist_ok=True)
+        self._executar(
+            "CREATE TABLE IF NOT EXISTS contratantes ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, doc TEXT NOT NULL UNIQUE, nome TEXT NOT NULL, "
+            "inscricao_municipal TEXT DEFAULT '', telefone TEXT DEFAULT '', email TEXT DEFAULT '', "
+            "endereco TEXT DEFAULT '', municipio TEXT DEFAULT '', uf TEXT DEFAULT '', cep TEXT DEFAULT '', "
+            "ibge TEXT DEFAULT '', descricao TEXT DEFAULT '', observacao TEXT DEFAULT '', "
+            "criado_em TEXT, atualizado_em TEXT)")
+
+    def _executar(self, sql, params=(), buscar=False):
+        con = sqlite3.connect(self.caminho)
+        con.row_factory = sqlite3.Row
+        try:
+            cur = con.execute(sql, params)
+            linhas = [dict(l) for l in cur.fetchall()] if buscar else None
+            con.commit()
+            return linhas
+        finally:
+            con.close()
+
+    def buscar_por_doc(self, doc):
+        achados = self._executar("SELECT * FROM contratantes WHERE doc = ?", (so_digitos(doc),), buscar=True)
+        return achados[0] if achados else None
+
+    def listar(self, termo=""):
+        linhas = self._executar("SELECT * FROM contratantes ORDER BY nome COLLATE NOCASE", buscar=True)
+        texto, numeros = sem_acento(termo).strip(), so_digitos(termo)
+        if not texto:
+            return linhas
+        return [l for l in linhas if texto in sem_acento(l["nome"]) or (numeros and numeros in l["doc"])]
+
+    def inserir(self, dados):
+        agora = datetime.now().isoformat(timespec="seconds")
+        colunas = ", ".join(CAMPOS_CONTRATANTE)
+        marcas = ", ".join("?" for _ in CAMPOS_CONTRATANTE)
+        try:
+            self._executar(f"INSERT INTO contratantes ({colunas}, criado_em, atualizado_em) VALUES ({marcas}, ?, ?)",
+                           tuple(dados.get(c, "") for c in CAMPOS_CONTRATANTE) + (agora, agora))
+        except sqlite3.IntegrityError:
+            raise ValueError("Já existe um contratante com este CPF/CNPJ.")
+
+    def atualizar(self, id_, dados):
+        agora = datetime.now().isoformat(timespec="seconds")
+        sets = ", ".join(f"{c} = ?" for c in CAMPOS_CONTRATANTE)
+        try:
+            self._executar(f"UPDATE contratantes SET {sets}, atualizado_em = ? WHERE id = ?",
+                           tuple(dados.get(c, "") for c in CAMPOS_CONTRATANTE) + (agora, id_))
+        except sqlite3.IntegrityError:
+            raise ValueError("Já existe outro contratante com este CPF/CNPJ.")
+
+    def excluir(self, id_):
+        self._executar("DELETE FROM contratantes WHERE id = ?", (id_,))
+
+
+class JanelaEditarContratante(tk.Toplevel):
+    CAMPOS = (("nome", "Nome/Razão Social"), ("doc", "CPF/CNPJ"), ("inscricao_municipal", "Insc. Municipal"),
+              ("telefone", "Telefone"), ("email", "E-mail"), ("endereco", "Endereço"), ("municipio", "Município"),
+              ("uf", "UF"), ("cep", "CEP"), ("ibge", "Cód. IBGE"))
+
+    def __init__(self, pai, banco, registro, ao_salvar):
+        super().__init__(pai)
+        self.banco, self.registro, self.ao_salvar = banco, registro, ao_salvar
+        self.title("Editar contratante")
+        self.geometry("560x620")
+        self.configure(bg=COR_FUNDO)
+        self.transient(pai)
+        corpo = ttk.Frame(self, padding=14)
+        corpo.pack(fill="both", expand=True)
+        corpo.columnconfigure(1, weight=1)
+        self.vars = {}
+        for linha, (chave, rotulo) in enumerate(self.CAMPOS):
+            ttk.Label(corpo, text=rotulo).grid(row=linha, column=0, sticky="w", padx=(0, 10), pady=4)
+            valor = formatar_doc(registro[chave]) if chave == "doc" else (registro[chave] or "")
+            var = tk.StringVar(value=valor)
+            ttk.Entry(corpo, textvariable=var).grid(row=linha, column=1, sticky="ew", pady=4)
+            self.vars[chave] = var
+        self.textos = {}
+        for i, (chave, rotulo) in enumerate((("descricao", "Descrição do serviço"), ("observacao", "Observação"))):
+            linha = len(self.CAMPOS) + i
+            ttk.Label(corpo, text=rotulo).grid(row=linha, column=0, sticky="nw", padx=(0, 10), pady=4)
+            caixa = tk.Text(corpo, height=3, wrap="word", font=("Segoe UI", 10), relief="solid", borderwidth=1)
+            caixa.grid(row=linha, column=1, sticky="ew", pady=4)
+            caixa.insert("1.0", registro[chave] or "")
+            self.textos[chave] = caixa
+        botoes = ttk.Frame(corpo)
+        botoes.grid(row=len(self.CAMPOS) + 2, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(botoes, text="Salvar alterações", style="Principal.TButton", command=self._salvar).pack(side="right")
+        ttk.Button(botoes, text="Cancelar", command=self.destroy).pack(side="right", padx=8)
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _salvar(self):
+        dados = {c: v.get().strip() for c, v in self.vars.items()}
+        dados["doc"] = so_digitos(dados["doc"])
+        dados["uf"] = dados["uf"].upper()
+        for chave, caixa in self.textos.items():
+            dados[chave] = caixa.get("1.0", "end-1c").strip()
+        if not dados["nome"]:
+            messagebox.showwarning("Atenção", "Preencha o nome do contratante.", parent=self)
+            return
+        if len(dados["doc"]) not in (11, 14):
+            messagebox.showwarning("Atenção", "Informe o CPF (11 números) ou o CNPJ (14 números).", parent=self)
+            return
+        try:
+            self.banco.atualizar(self.registro["id"], dados)
+        except ValueError as erro:
+            messagebox.showwarning("Atenção", str(erro), parent=self)
+            return
+        except sqlite3.Error as erro:
+            messagebox.showerror("Erro", f"Não foi possível salvar:\n{erro}", parent=self)
+            return
+        messagebox.showinfo("Pronto!", "Dados do contratante atualizados.", parent=self)
+        self.ao_salvar()
+        self.destroy()
+
+
+class JanelaContratantes(tk.Toplevel):
+    def __init__(self, pai, banco, ao_selecionar):
+        super().__init__(pai)
+        self.banco, self.ao_selecionar = banco, ao_selecionar
+        self.mapa = {}
+        self.title("Contratantes Salvos")
+        self.geometry("780x500")
+        self.minsize(640, 380)
+        self.configure(bg=COR_FUNDO)
+        self.transient(pai)
+
+        topo = ttk.Frame(self, padding=(14, 12, 14, 6))
+        topo.pack(fill="x")
+        ttk.Label(topo, text="Pesquisar (nome ou CPF/CNPJ):").pack(side="left")
+        self.var_busca = tk.StringVar()
+        entrada = ttk.Entry(topo, textvariable=self.var_busca)
+        entrada.pack(side="left", fill="x", expand=True, padx=8)
+        self.var_busca.trace_add("write", lambda *a: self._atualizar())
+        entrada.focus_set()
+
+        meio = ttk.Frame(self, padding=(14, 0, 14, 0))
+        meio.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(meio, columns=("nome", "doc", "municipio"), show="headings", height=12)
+        self.tree.heading("nome", text="Nome / Razão social")
+        self.tree.heading("doc", text="CPF/CNPJ")
+        self.tree.heading("municipio", text="Município")
+        self.tree.column("nome", width=360, anchor="w")
+        self.tree.column("doc", width=150, anchor="w")
+        self.tree.column("municipio", width=170, anchor="w")
+        barra = ttk.Scrollbar(meio, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=barra.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        barra.pack(side="right", fill="y")
+        self.tree.bind("<Double-1>", lambda e: self._selecionar())
+
+        rodape = ttk.Frame(self, padding=14)
+        rodape.pack(fill="x")
+        self.lbl_qtd = ttk.Label(rodape, text="")
+        self.lbl_qtd.pack(side="left")
+        ttk.Button(rodape, text="Selecionar", style="Principal.TButton", command=self._selecionar).pack(side="right")
+        ttk.Button(rodape, text="Excluir", command=self._excluir).pack(side="right", padx=8)
+        ttk.Button(rodape, text="Editar", command=self._editar).pack(side="right")
+        ttk.Button(rodape, text="Fechar", command=self.destroy).pack(side="right", padx=8)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self._atualizar()
+
+    def _atualizar(self):
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        try:
+            linhas = self.banco.listar(self.var_busca.get())
+        except sqlite3.Error as erro:
+            messagebox.showerror("Erro", f"Não foi possível ler os contratantes:\n{erro}", parent=self)
+            linhas = []
+        self.mapa = {}
+        for l in linhas:
+            iid = str(l["id"])
+            self.mapa[iid] = l
+            cidade = f"{l['municipio']} - {l['uf']}" if l["municipio"] and l["uf"] else (l["municipio"] or "")
+            self.tree.insert("", "end", iid=iid, values=(l["nome"], formatar_doc(l["doc"]), cidade))
+        self.lbl_qtd.config(text=f"{len(linhas)} contratante(s)")
+
+    def _registro_selecionado(self):
+        marcados = self.tree.selection()
+        if not marcados:
+            messagebox.showinfo("Contratantes Salvos", "Clique em um contratante da lista primeiro.", parent=self)
+            return None
+        return self.mapa.get(marcados[0])
+
+    def _selecionar(self):
+        registro = self._registro_selecionado()
+        if registro:
+            self.destroy()
+            self.ao_selecionar(registro)
+
+    def _editar(self):
+        registro = self._registro_selecionado()
+        if registro:
+            JanelaEditarContratante(self, self.banco, registro, self._atualizar)
+
+    def _excluir(self):
+        registro = self._registro_selecionado()
+        if not registro:
+            return
+        if not messagebox.askyesno("Excluir contratante",
+                                   f"Excluir o contratante\n\n{registro['nome']}\n\n"
+                                   "As notas (PDF) já emitidas não são afetadas. Deseja excluir?", parent=self):
+            return
+        try:
+            self.banco.excluir(registro["id"])
+        except sqlite3.Error as erro:
+            messagebox.showerror("Erro", f"Não foi possível excluir:\n{erro}", parent=self)
+            return
+        self._atualizar()
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
+        self._db = None  # banco de contratantes (criado na hora de usar)
         self.title("Gerador de RPS-e")
         self.geometry("940x880")
         self.minsize(880, 800)
@@ -683,6 +929,10 @@ class App(tk.Tk):
         self._carregar_empresa()
         self._preencher_padrao()
         self._atualizar_total()
+        try:
+            self._banco()  # cria o banco de contratantes na primeira vez
+        except (sqlite3.Error, OSError):
+            pass
 
     # ---------- visual ----------
     def _estilo(self):
@@ -758,6 +1008,10 @@ class App(tk.Tk):
         self._campo(q2, "UF", "t_uf", 3, 2)
         self._campo(q2, "CEP", "t_cep", 3, 4)
         self._campo(q2, "Cód. IBGE", "t_ibge", 4, 0)
+        barra_contr = ttk.Frame(q2)
+        barra_contr.grid(row=4, column=2, columnspan=4, sticky="e")
+        ttk.Button(barra_contr, text="Contratantes Salvos", command=self._abrir_contratantes).pack(side="right")
+        ttk.Button(barra_contr, text="Salvar Contratante", command=self._salvar_contratante).pack(side="right", padx=8)
 
         q3 = ttk.LabelFrame(corpo, text="  Serviço e valores  ", padding=10)
         q3.pack(fill="both", expand=True, pady=(12, 0))
@@ -873,6 +1127,76 @@ class App(tk.Tk):
     def _salvar_empresa_msg(self):
         self._salvar_empresa()
         messagebox.showinfo("Pronto!", "Dados da empresa salvos. Agora é só ir na aba 'Nova nota'.")
+
+    # ---------- contratantes salvos ----------
+    def _banco(self):
+        if getattr(self, "_db", None) is None:
+            self._db = BancoContratantes(os.path.join(PASTA_PROGRAMA, ARQUIVO_BANCO))
+        return self._db
+
+    def _dados_contratante_tela(self):
+        g = lambda chave: self.campos[chave].get().strip()
+        return {
+            "doc": so_digitos(g("t_cnpj")), "nome": g("t_nome"), "inscricao_municipal": g("t_im"),
+            "telefone": g("t_tel"), "email": g("t_email"), "endereco": g("t_endereco"),
+            "municipio": g("t_municipio"), "uf": g("t_uf").upper(), "cep": g("t_cep"), "ibge": g("t_ibge"),
+            "descricao": self.txt_desc.get("1.0", "end-1c").strip(),
+            "observacao": self.txt_obs.get("1.0", "end-1c").strip(),
+        }
+
+    def _salvar_contratante(self):
+        dados = self._dados_contratante_tela()
+        if not dados["nome"]:
+            messagebox.showwarning("Atenção", "Preencha o Nome/Empresa do contratante antes de salvar.")
+            return
+        if len(dados["doc"]) not in (11, 14):
+            messagebox.showwarning("Atenção", "Informe o CPF (11 números) ou o CNPJ (14 números) do contratante.")
+            return
+        try:
+            banco = self._banco()
+            existente = banco.buscar_por_doc(dados["doc"])
+            if existente:
+                if not messagebox.askyesno("Contratante já cadastrado",
+                                           f"{existente['nome']}\nCPF/CNPJ {formatar_doc(existente['doc'])}\n\n"
+                                           "Este contratante já está salvo. Deseja atualizar o cadastro "
+                                           "com os dados que estão na tela?"):
+                    return
+                banco.atualizar(existente["id"], dados)
+                messagebox.showinfo("Pronto!", f"Cadastro atualizado:\n{dados['nome']}")
+            else:
+                banco.inserir(dados)
+                messagebox.showinfo("Pronto!", f"Contratante salvo:\n{dados['nome']}")
+        except (sqlite3.Error, OSError, ValueError) as erro:
+            messagebox.showerror("Erro", f"Não foi possível salvar o contratante:\n{erro}")
+
+    def _abrir_contratantes(self):
+        try:
+            JanelaContratantes(self, self._banco(), self._aplicar_contratante)
+        except (sqlite3.Error, OSError) as erro:
+            messagebox.showerror("Erro", f"Não foi possível abrir os contratantes:\n{erro}")
+
+    def _aplicar_contratante(self, registro):
+        """Preenche o formulário com o contratante escolhido (data, horário e valor ficam como estão)."""
+        mapa = {"t_cnpj": formatar_doc(registro["doc"]), "t_nome": registro["nome"],
+                "t_im": registro["inscricao_municipal"], "t_tel": registro["telefone"],
+                "t_email": registro["email"], "t_endereco": registro["endereco"],
+                "t_municipio": registro["municipio"], "t_uf": registro["uf"],
+                "t_cep": registro["cep"], "t_ibge": registro["ibge"]}
+        for chave, valor in mapa.items():
+            self.campos[chave].set(valor or "")
+        if registro.get("descricao"):
+            self.txt_desc.delete("1.0", "end")
+            self.txt_desc.insert("1.0", registro["descricao"])
+            self._limitar(self.txt_desc, LIMITE_DESCRICAO, self.lbl_cont_desc)
+        if registro.get("observacao"):
+            self.txt_obs.delete("1.0", "end")
+            self.txt_obs.insert("1.0", registro["observacao"])
+            self._limitar(self.txt_obs, LIMITE_OBS, self.lbl_cont_obs)
+        if getattr(self, "nb", None) is not None:
+            self.nb.select(0)
+        self._atualizar_total()
+        messagebox.showinfo("Contratante carregado",
+                            f"{registro['nome']}\n\nAgora é só conferir a data, o horário e o valor do serviço.")
 
     def _abrir_pasta(self):
         pasta = os.path.join(PASTA_PROGRAMA, PASTA_SAIDA)
